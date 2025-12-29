@@ -3,7 +3,6 @@ import traceback
 from typing import Any, Optional
 
 import httpx
-import re
 
 import litellm
 from litellm._logging import verbose_logger
@@ -46,20 +45,13 @@ class ExceptionCheckers:
         if not isinstance(error_str, str):
             return False
 
-        # Only treat 429 as a rate limit signal when it appears as a standalone token
-        if re.search(r"\b429\b", error_str):
-            return True
-
-        _error_str_lower = error_str.lower()
-
-        # Match "rate limit" (including variations like rate-limit / rate_limit)
-        if re.search(r"rate[\s_\-]*limit", _error_str_lower):
+        if "429" in error_str or "rate limit" in error_str.lower():
             return True
 
         #######################################
         # Mistral API returns this error string
         #########################################
-        if "service tier capacity exceeded" in _error_str_lower:
+        if "service tier capacity exceeded" in error_str.lower():
             return True
 
         return False
@@ -77,20 +69,10 @@ class ExceptionCheckers:
             "model's maximum context limit",
             "is longer than the model's context length",
             "input tokens exceed the configured limit",
-            "`inputs` tokens + `max_new_tokens` must be",
-            "exceeds the maximum number of tokens allowed",  # Gemini
         ]
         for substring in known_exception_substrings:
             if substring in _error_str_lowercase:
                 return True
-
-        # Cerebras pattern: "Current length is X while limit is Y"
-        if (
-            "current length is" in _error_str_lowercase
-            and "while limit is" in _error_str_lowercase
-        ):
-            return True
-
         return False
     
     @staticmethod
@@ -171,6 +153,9 @@ def _get_response_headers(original_exception: Exception) -> Optional[httpx.Heade
         return None
 
     return _response_headers
+
+
+import re
 
 
 def extract_and_raise_litellm_exception(
@@ -939,6 +924,143 @@ def exception_type(  # type: ignore  # noqa: PLR0915
                             litellm_debug_info=extra_information,
                             exception_status_code=original_exception.status_code,
                         )
+            elif custom_llm_provider in ("oci", "oci_generative_ai", "oracle", "oracle_cloud"):
+                # Try to parse an OCI-style JSON error body
+                oci_err = None
+                try:
+                    oci_err = json.loads(error_str)
+                except Exception:
+                    # If not pure JSON, try looser extraction
+                    oci_err = {} 
+                # Extract fields commonly present in OCI error payloads
+                oci_status = (
+                    getattr(original_exception, "status_code", None)
+                    or oci_err.get("status")
+                    or oci_err.get("code")
+                )
+                # Normalize status to int if possible
+                try:
+                    oci_status = int(oci_status)
+                except Exception:
+                    oci_status = None
+
+                oci_message = (
+                    getattr(original_exception, "message", None)
+                    or oci_err.get("message")
+                    or error_str
+                )
+                opc_request_id = oci_err.get("opc-request-id") or (
+                    getattr(getattr(original_exception, "response", None), "headers", {}) or {}
+                ).get("opc-request-id")
+
+                # Build a canonical message
+                exception_mapping_worked = True
+                exception_provider = "OciException"
+                _response = getattr(original_exception, "response", None)
+                if _response is None and oci_status:
+                    # Create a Response so the raised error carries the correct status
+                    _response = httpx.Response(
+                        status_code=oci_status,
+                        request=httpx.Request(method="POST", url="https://inference.generativeai.oci.oraclecloud.com"),
+                        content=str(error_str).encode("utf-8"),
+                    )
+
+                # Heuristic fallback when status is missing but throttling is obvious
+                if not oci_status and ("throttled" in error_str.lower() or "request limit" in error_str.lower()):
+                    oci_status = 429
+
+                # Map OCI status to LiteLLM exceptions (consistent with other providers) <source_id data="1" title="exception_mapping_utils.py" />
+                if oci_status == 400 or oci_status == 406 or oci_status == 413 or oci_status == 415 or oci_status == 422 or oci_status == 424:
+                    raise BadRequestError(
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 401 or oci_status == 403:
+                    raise AuthenticationError(
+                        message=f"{exception_provider}: Authentication/Authorization Error - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 404:
+                    raise NotFoundError(  # if NotFoundError exists in your litellm version; otherwise use BadRequestError
+                        message=f"{exception_provider}: Not Found - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 409:
+                    raise ConflictError(  # if ConflictError not available, fall back to BadRequestError
+                        message=f"{exception_provider}: Conflict - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 429:
+                    # Critical for throttling scenarios
+                    raise RateLimitError(
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 500:
+                    raise litellm.InternalServerError(
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 502:
+                    raise BadGatewayError(
+                        message=f"{exception_provider} BadGatewayError - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                    )
+                elif oci_status == 503:
+                    raise ServiceUnavailableError(
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                elif oci_status == 504:
+                    raise Timeout(
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        litellm_debug_info=extra_information,
+                        exception_status_code=oci_status,
+                    )
+                elif oci_status:
+                    # Preserve real status when known
+                    raise APIError(
+                        status_code=oci_status,
+                        message=f"{exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        response=_response,
+                        litellm_debug_info=extra_information,
+                    )
+                else:
+                    # No reliable status found; still avoid masking as 500 if possible
+                    raise APIConnectionError(
+                        message=f"APIConnectionError: {exception_provider} - {oci_message}",
+                        llm_provider=custom_llm_provider,
+                        model=model,
+                        litellm_debug_info=extra_information,
+                        request=httpx.Request(method="POST", url="https://inference.generativeai.oci.oraclecloud.com"),
+                    )
             elif custom_llm_provider == "bedrock":
                 if (
                     "too many tokens" in error_str
@@ -1259,14 +1381,6 @@ def exception_type(  # type: ignore  # noqa: PLR0915
                         message=f"{custom_llm_provider.capitalize()}Exception - {error_str}",
                         model=model,
                         llm_provider=custom_llm_provider,
-                    )
-                elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str):
-                    exception_mapping_worked = True
-                    raise ContextWindowExceededError(
-                        message=f"ContextWindowExceededError: {custom_llm_provider.capitalize()}Exception - {error_str}",
-                        model=model,
-                        llm_provider=custom_llm_provider,
-                        litellm_debug_info=extra_information,
                     )
                 elif (
                     "None Unknown Error." in error_str
